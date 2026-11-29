@@ -55,6 +55,53 @@ test('Partial loss leaves actual paid sales and other products intact', () => {
   close(after.fuelLeakLossLiters, 1);
 });
 
+test('Pump Out reduces paid sales and cash while counting the metered tank outflow once', () => {
+  const {report, pump} = reportWithLoss(1);
+  report.fuelLeakLosses[0].kind = 'pumpOut';
+  report.fuelLeakLosses[0].notes = '';
+  const original = structuredClone(report);
+  original.fuelLeakLosses = [];
+  const before = compute(original), after = compute(report);
+  assert.equal(validateFuelLeakLosses(report, {requireNotes: true}), '');
+  close(after.pumpOutLiters, 1);
+  close(after.fuelLeakLossLiters, 0);
+  close(after.fuelLiters.Regular, 1.38);
+  close(before.expectedCash - after.expectedCash, 88.8);
+  close(after.tankOutflowLiters.Regular, 2.38);
+  close(after.tankRows[1].expectedDip, before.tankRows[1].expectedDip);
+  close(pumpSalesBreakdown(report, pump).paidSales, after.fuelSales);
+  assert.deepEqual(report.pumpRows, original.pumpRows);
+});
+
+test('Pump Out requires a real nozzle and stays within the metered volume at the selected price', () => {
+  const {report, pump} = reportWithLoss(1);
+  const entry = report.fuelLeakLosses[0];
+  entry.kind = 'pumpOut';
+  entry.pumpRowId = '';
+  assert.match(validateFuelLeakLosses(report), /Select the pump nozzle/);
+  entry.pumpRowId = pump.id;
+  report.midShiftBasePrices = {...report.prices};
+  report.midShiftPriceChanges = [{id:'price-change', product:'Regular', effectiveTime:'09:00', newPrice:90, readings:{[pump.id]:pump.opening+1}}];
+  entry.pricePerLiter = 88.8;
+  assert.equal(validateFuelLeakLosses(report), '');
+  report.fuelLeakLosses.push({...entry, id:'other-loss', kind:undefined, liters:0.25});
+  assert.match(validateFuelLeakLosses(report), /exceed the liters recorded at that selling price/);
+  entry.pricePerLiter = 90;
+  assert.equal(validateFuelLeakLosses(report), '');
+});
+
+test('Saving Pump Out retains the entry and records a separate audit event', async () => {
+  const {state, report, key, cashier} = fixture();
+  const pump = report.pumpRows.find(row => row.product === 'Regular');
+  pump.closing = pump.opening + 12;
+  pump.closingEntered = true;
+  report.fuelLeakLosses = [{id:'fixture-pump-out',kind:'pumpOut',product:pump.product,pumpRowId:pump.id,liters:10}];
+  const saved = await runAction(state, cashier, '/api/reports/save', {report, operation:'draft'});
+  assert.deepEqual(saved.result.report.fuelLeakLosses, report.fuelLeakLosses);
+  assert.ok(saved.state.audit.some(event => event.action === 'pump-out-changed' && event.reportKey === key));
+  assert.ok(!saved.state.audit.some(event => event.action === 'fuel-leak-loss-changed' && event.reportKey === key));
+});
+
 test('Displayed pump sales preserve meter readings and distinguish partial, full and excess loss',()=>{
   for(const loss of [0,1,2.38,230.88]) {
     const {report,pump}=reportWithLoss(loss),original=structuredClone(pump);

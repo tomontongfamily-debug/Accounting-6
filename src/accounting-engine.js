@@ -2,7 +2,7 @@ import { hasPumpOpening, pumpMeterSales as pumpRowSales } from './fuel-leak-loss
 import { managerReconciliationAdjustments } from './manager-reconciliation.js';
 import { cvFuelIssueSummary } from './cv-fuel-issues.js';
 import { additionalReviewFlags } from './accounting-review.js';
-import {fuelLeakLossSummary, fuelLeakSalesForLoss, pumpLeakSales, pumpLeakLiters, pumpSaleLiters, returnedCalibrationSummary, calibrationAmount} from './fuel-leak-loss.js';
+import {fuelLeakLossSummary, fuelLeakSalesForLoss, isPumpOut, pumpNonSaleSales, pumpLeakLiters, pumpOutLiters, pumpSaleLiters, returnedCalibrationSummary, calibrationAmount} from './fuel-leak-loss.js';
 import { useEffect, useMemo, useRef, useState } from "react";
 import { cashierReportDateDisplay } from "./cashier-date.js";
 import { OWNER_PERIOD_OPTIONS, ownerCashTrendRows, ownerPeriodRange, ownerReportsForPeriod } from "./owner-period.js";
@@ -1006,7 +1006,7 @@ function compute(report) {
     const unadjustedExpectedDip = n(row.opening) + n(row.delivery) - tankOutflowLiters[row.product] - n(row.pullOut);
     const expectedDip = unadjustedExpectedDip - leakLoss.tankLiters[row.product];
     return { ...row, expectedDip, unadjustedExpectedDip,
-      leakLossLiters: leakLoss.meteredLiters[row.product] + leakLoss.tankLiters[row.product],
+      leakLossLiters: leakLoss.meteredLiters[row.product] + leakLoss.tankLiters[row.product] - leakLoss.pumpOutLiters[row.product],
       unmeteredLeakLossLiters: leakLoss.tankLiters[row.product],
       unadjustedVariance: tankVarianceAmount(report, row, unadjustedExpectedDip),
       variance: tankVarianceAmount(report, row, expectedDip) };
@@ -1017,6 +1017,7 @@ function compute(report) {
     fuelSalesByProduct,
     tankOutflowLiters,
     fuelLeakLossLiters: leakLoss.liters,
+    pumpOutLiters: leakLoss.pumpOutTotal,
     fuelLeakLossSales: leakLoss.sales,
     totalLiters,
     fuelSales,
@@ -2025,8 +2026,8 @@ function exportDetailedReportsToExcel(reports, summary, startDate, endDate) {
   ];
 
   const pumpLedgerRows = [
-    sheetTitle("PUMP NOZZLE DETAIL", 16),
-    excelRow(["BRANCH", "DATE", "SHIFT", "PUMP", "NOZZLE", "PRODUCT", "OPENING", "CLOSING", "METERED LITERS", "LEAK LOSS (L)", "LITERS SOLD", "NEGATIVE VARIANCE", "PUMP PRICE", "ESTIMATED SALES", "CASHIER", "REPORT STATUS"].map((label) => excelCell(label, "Header"))),
+    sheetTitle("PUMP NOZZLE DETAIL", 17),
+    excelRow(["BRANCH", "DATE", "SHIFT", "PUMP", "NOZZLE", "PRODUCT", "OPENING", "CLOSING", "METERED LITERS", "LEAK LOSS (L)", "PUMP OUT (L)", "LITERS SOLD", "NEGATIVE VARIANCE", "PUMP PRICE", "ESTIMATED SALES", "CASHIER", "REPORT STATUS"].map((label) => excelCell(label, "Header"))),
     ...exportReports.flatMap((report) => (report.pumpRows || []).map((row) => {
       const meteredLiters = pumpLitersSold(row);
       const litersSold = pumpSaleLiters(report, row);
@@ -2043,10 +2044,11 @@ function exportDetailedReportsToExcel(reports, summary, startDate, endDate) {
         excelCell(n(row.closing)),
         excelCell(meteredLiters),
         excelCell(pumpLeakLiters(report, row)),
+        excelCell(pumpOutLiters(report, row)),
         excelCell(litersSold),
         excelCell(negativeVariance, negativeVariance < 0 ? "RedValue" : "Cell"),
         excelCell(pumpPrice),
-        excelCell(Math.max(0, pumpRowSales(report, row) - pumpLeakSales(report, row, pump => pumpRowSales(report, pump)))),
+        excelCell(Math.max(0, pumpRowSales(report, row) - pumpNonSaleSales(report, row))),
         excelCell(report.cashierName || "", "Text"),
         excelCell(reportStatusText(report), "Text"),
       ]);
@@ -2081,10 +2083,10 @@ function exportDetailedReportsToExcel(reports, summary, startDate, endDate) {
     }),
   ];
 
-  const leakLedgerRows = [
-    sheetTitle("FUEL LEAK LOSS", 10),
-    excelRow(["BRANCH", "DATE", "SHIFT", "PRODUCT", "LOSS SOURCE", "LEAK LOSS (L)", "METERED SALES EXCLUDED (PHP)", "EXPLANATION", "RECORDED BY", "RECORDED AT"].map(label => excelCell(label, "Header"))),
-    ...exportReports.flatMap(report => (report.fuelLeakLosses || []).map(loss => {
+  const fuelAdjustmentLedgerRows = (pumpOut) => [
+    sheetTitle(pumpOut ? "PUMP OUT" : "FUEL LEAK LOSS", 10),
+    excelRow(["BRANCH", "DATE", "SHIFT", "PRODUCT", "SOURCE", pumpOut ? "PUMP OUT (L)" : "LEAK LOSS (L)", "METERED SALES EXCLUDED (PHP)", "EXPLANATION", "RECORDED BY", "RECORDED AT"].map(label => excelCell(label, "Header"))),
+    ...exportReports.flatMap(report => (report.fuelLeakLosses || []).filter(row => isPumpOut(row) === pumpOut).map(loss => {
       const pump = report.pumpRows.find(row => row.id === loss.pumpRowId);
       return excelRow([
         excelCell(report.branch, "Text"), excelCell(report.date, "Text"), excelCell(shortShiftLabel(report.shiftId), "Text"),
@@ -2161,9 +2163,10 @@ function exportDetailedReportsToExcel(reports, summary, startDate, endDate) {
     excelWorksheet("DIP REFERENCE", [92, 74, 96, 82, 82, 82, 82, 82, 82, 82, 82, 82, 82, 82, 82, 82], ugtRows),
     excelWorksheet("SYSTEM REPORT", [92, 74, 96, 120, 110, 110, 110, 130, 130, 130, 120, 110, 110, 110], systemRows),
     excelWorksheet("PRICE AUDIT", [92, 78, 96, 90, 102, 90, 90, 112, 108, 108, 90, 98, 120], priceAuditRows),
-    excelWorksheet("PUMP NOZZLE DETAIL", [92, 78, 96, 86, 90, 86, 94, 94, 94, 94, 94, 108, 90, 104, 120, 120], pumpLedgerRows),
+    excelWorksheet("PUMP NOZZLE DETAIL", [92, 78, 96, 86, 90, 86, 94, 94, 94, 94, 94, 94, 108, 90, 104, 120, 120], pumpLedgerRows),
     excelWorksheet("DIP REFERENCE DETAIL", [92, 78, 96, 120, 86, 96, 96, 86, 92, 92, 92, 92, 100, 94, 94, 94, 120, 120], tankLedgerRows),
-    excelWorksheet("FUEL LEAK LOSS", [92, 78, 96, 86, 180, 100, 160, 260, 160, 170], leakLedgerRows),
+    excelWorksheet("FUEL LEAK LOSS", [92, 78, 96, 86, 180, 100, 160, 260, 160, 170], fuelAdjustmentLedgerRows(false)),
+    ...(exportReports.some(report => (report.fuelLeakLosses || []).some(isPumpOut)) ? [excelWorksheet("PUMP OUT", [92, 78, 96, 86, 180, 100, 160, 260, 160, 170], fuelAdjustmentLedgerRows(true))] : []),
     excelWorksheet("BANK DEPOSIT AUDIT", [92, 78, 96, 130, 130, 96, 130, 84, 116, 84, 116, 120, 120], bankAuditRows),
     excelWorksheet("DEDUCTION AUDIT", [92, 78, 96, 130, 96, 120, 120, 180, 86, 86, 86, 86], deductionAuditRows),
     excelWorksheet("PO CASH VOUCHER", [92, 78, 96, 120, 110, 180, 96, 120, 120, 180, 120], poPrAuditRows),

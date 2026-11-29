@@ -1,6 +1,6 @@
 import { BRANCHES, SHIFT_IDS } from "./supabase.js";
 import { isStationPreOpeningSlot, openingSlotHealth } from "../../src/opening-health.js";
-import { pumpMeterLiters, pumpMeterSales } from "../../src/fuel-leak-loss.js";
+import { isPumpOut, pumpMeterLiters, pumpMeterSales } from "../../src/fuel-leak-loss.js";
 import { compute } from "../../src/accounting-engine.js";
 
 export function manilaDateOffset(days = 0) {
@@ -55,7 +55,7 @@ function countedDeductions(deductions = {}) {
 }
 
 export function computeReportFuel(report = {}) {
-  if (report.branch === "Liloan" || report.pilot === true) {
+  if (report.branch === "Liloan" || report.pilot === true || (Array.isArray(report.fuelLeakLosses) && report.fuelLeakLosses.some(isPumpOut))) {
     const totals = reportTotals(report);
     return { liters: totals.totalLiters, sales: totals.fuelSales };
   }
@@ -81,7 +81,7 @@ export function computeReportFuel(report = {}) {
 }
 
 export function computeReportCash(report = {}) {
-  if (report.branch === "Liloan" || report.pilot === true) {
+  if (report.branch === "Liloan" || report.pilot === true || (Array.isArray(report.fuelLeakLosses) && report.fuelLeakLosses.some(isPumpOut))) {
     const { grossSales, bankDeposit, expectedCash, pendingCashOnHand, cashVariance } = reportTotals(report);
     return { grossSales, bankDeposit, expectedCash, pendingCashOnHand, cashVariance };
   }

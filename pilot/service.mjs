@@ -16,7 +16,7 @@ import {temporaryPriceGrant,temporaryManualPriceOpen,validTemporaryManualPriceRe
 
 import { accountingTiming, dateOffset } from './integrations.mjs';
 import { storePage } from '../api/_shared/store-page.js';
-import { validateFuelLeakLosses } from '../src/fuel-leak-loss.js';
+import { isPumpOut, validateFuelLeakLosses } from '../src/fuel-leak-loss.js';
 import {tankDeliveryError,sameTankDelivery,newTankDelivery,newTankDeliveryLoad,tankDeliveryLoadError,deliveryLoadEntries} from '../src/tank-deliveries.js';
 import { refreshPosReport } from './pos-redemptions.mjs';
 import { SELLING_PRODUCTS, carryMidShiftPrices, confirmedDailyPricePatch, syncUnsubmittedPrices } from './prices.mjs';
@@ -383,7 +383,11 @@ function validatePriceReadingOrder(report,change) {
       const previousRows=old?.pumpRows||[];
       for(const row of r.pumpRows) if(row.readingConfirmed && !previousRows.find(p=>p.id===row.id&&p.readingConfirmed&&p.closing===row.closing&&p.photo_path===row.photo_path)) audit(row.ocr_was_edited?'ocr-reading-edited':'pump-reading-confirmed',session,{reportKey:keyOf(r),rowId:row.id,ocr:row.ocr_detected_reading,final:row.closing});
       if(JSON.stringify(old?.deliveries||[])!==JSON.stringify(r.deliveries||[])) audit('tank-delivery-changed',session,{reportKey:keyOf(r),before:old?.deliveries||[],after:r.deliveries||[]});
-      if(JSON.stringify(old?.fuelLeakLosses||[])!==JSON.stringify(r.fuelLeakLosses||[])) audit('fuel-leak-loss-changed',session,{reportKey:keyOf(r),before:old?.fuelLeakLosses||[],after:r.fuelLeakLosses||[]});
+      for (const [pumpOut, action] of [[false, 'fuel-leak-loss-changed'], [true, 'pump-out-changed']]) {
+        const before = (old?.fuelLeakLosses || []).filter(entry => isPumpOut(entry) === pumpOut);
+        const after = (r.fuelLeakLosses || []).filter(entry => isPumpOut(entry) === pumpOut);
+        if (JSON.stringify(before) !== JSON.stringify(after)) audit(action, session, {reportKey:keyOf(r), before, after});
+      }
       if(JSON.stringify(old?.purchaseRows||[])!==JSON.stringify(r.purchaseRows||[])) audit('manual-deduction-changed',session,{reportKey:keyOf(r),before:old?.purchaseRows||[],after:r.purchaseRows||[]});
       return send(storeReport(r,session,input.operation==='submit'?'report-submitted':'draft-saved'));
     }

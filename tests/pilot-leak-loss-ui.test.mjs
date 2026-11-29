@@ -40,9 +40,14 @@ test('Leak loss keeps saved readings and sales visible on desktop and phone, inc
       await card.getByText('392,574.09',{exact:true}).waitFor();
       assert.deepEqual(await page.evaluate(()=>window.leakTestReport.pumpRows),report.pumpRows);
       await page.getByLabel('Fuel leak loss liters',{exact:true}).fill('5');
+      await page.getByRole('button',{name:'Add Pump Out',exact:true}).click();
+      await page.getByLabel('Pump Out nozzle',{exact:true}).selectOption(row.id);
+      await page.getByLabel('Pump Out liters',{exact:true}).fill('2');
+      assert.match(await sales.innerText(),/Pump Out: 2\.00 L/);
+      assert.match(await sales.innerText(),/Paid sales: 11\.37 L/);
       await page.evaluate(()=>window.setLeakTestReport(old=>({...old,confirmed:true})));
       await card.getByText('392,574.09',{exact:true}).waitFor();
-      assert.match(await sales.innerText(),/Paid sales: 13\.37 L/);
+      assert.match(await sales.innerText(),/Paid sales: 11\.37 L/);
       assert.equal(await card.getByRole('button',{name:/^(Yes, confirm reading|Save corrected reading)$/,exact:true}).count(),0);
       assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),true);
       assert.deepEqual(errors,[]);await page.close();
