@@ -26,8 +26,8 @@ const keyOf=r=>`${r.branch}__${r.date}__${r.shiftId}`;
 function PumpSales({report,row}) {
   const sales=pumpSalesBreakdown(report,row);
   return <div className="pump-sales" aria-label={`${row.pump} ${row.nozzle} sales`}>
-    <p>Metered: <b>{sales.meteredLiters.toFixed(2)} L</b> · Leak loss: <b>{sales.lossLiters.toFixed(2)} L</b></p>
-    {sales.excessLoss?<p className="error" role="alert">Leak loss exceeds the metered liters. Check the loss entry; the pump reading is still saved.</p>:<p>Paid sales: <b>{sales.paidLiters.toFixed(2)} L</b> · <b>{php(sales.paidSales)}</b>{sales.lossLiters>0&&sales.paidLiters<0.000001?' — all metered liters are recorded as loss.':''}</p>}
+    <p>Metered: <b>{sales.meteredLiters.toFixed(2)} L</b> · Leak loss: <b>{sales.lossLiters.toFixed(2)} L</b>{sales.pumpOutLiters>0&&<> · Pump Out: <b>{sales.pumpOutLiters.toFixed(2)} L</b></>}</p>
+    {sales.excessLoss?<p className="error" role="alert">Fuel adjustments exceed the metered liters. Check the entries before submitting.</p>:<p>Paid sales: <b>{sales.paidLiters.toFixed(2)} L</b> · <b>{php(sales.paidSales)}</b>{sales.lossLiters>0&&!sales.pumpOutLiters&&sales.paidLiters<0.000001?' — all metered liters are recorded as loss.':''}</p>}
   </div>;
 }
 export async function demoApi(path,body={},options) {
@@ -324,7 +324,7 @@ export function PumpPhotoWorkflow({report,onReading,onBusy}) {
   const total=key=>sales.reduce((sum,row)=>sum+row[key],0);
   return <section className="section"><div className="section-heading"><h2>{opening?'Opening pump readings':'Closing pump readings'}</h2><strong>{done} / {report.pumpRows.length} nozzles complete</strong></div><p>Photograph each {opening?'starting totalizer':'totalizer'}, check the detected number, then confirm. All readings and photos are required to continue.</p>
     {!report.confirmed&&<ReaderPreparation/>}
-    {!opening&&done>0&&<div className="pump-sales-summary" aria-label="Confirmed pump sales totals"><p>Metered liters: <b>{total('meteredLiters').toFixed(2)} L</b> · Leak loss: <b>{total('lossLiters').toFixed(2)} L</b></p><p>Total metered sales: <b>{php(total('grossSales'))}</b> · Paid pump sales: <b>{sales.some(row=>row.excessLoss)?'Check leak loss entries':php(total('paidSales'))}</b></p><small>Totals use confirmed pump readings. Tank calibration and other report adjustments are shown in the final report.</small></div>}
+    {!opening&&done>0&&<div className="pump-sales-summary" aria-label="Confirmed pump sales totals"><p>Metered liters: <b>{total('meteredLiters').toFixed(2)} L</b> · Leak loss: <b>{total('lossLiters').toFixed(2)} L</b>{total('pumpOutLiters')>0&&<> · Pump Out: <b>{total('pumpOutLiters').toFixed(2)} L</b></>}</p><p>Total metered sales: <b>{php(total('grossSales'))}</b> · Paid pump sales: <b>{sales.some(row=>row.excessLoss)?'Check fuel adjustments':php(total('paidSales'))}</b></p><small>Totals use confirmed pump readings. Tank calibration and other report adjustments are shown in the final report.</small></div>}
     <div className="pump-tabs" role="group" aria-label="Pumps">{groups.map(p=><button key={p} type="button" disabled={readingBusy} className={p===pump?'primary':'secondary'} onClick={()=>setPump(p)}>{p} · {report.pumpRows.filter(r=>r.pump===p&&readingComplete(r)).length}/{report.pumpRows.filter(r=>r.pump===p).length}</button>)}</div>
     {/* Keep cards mounted so changing pumps cannot discard background OCR. */}
     {groups.map(p=><div key={p} className="reading-grid" hidden={p!==pump} style={p!==pump?{display:'none'}:undefined}>{report.pumpRows.filter(r=>r.pump===p).map(row=><PhotoReading key={keyOf(report)+'__'+row.id} row={row} report={report} opening={opening} locked={report.confirmed} onConfirm={onReading} onBusy={onPumpBusy}/>)}</div>)}</section>;

@@ -13,7 +13,7 @@ import {FuelLeakLoss} from './fuel-leak-loss.jsx';
 import {ReturnedCalibration} from './returned-calibration.jsx';
 import {validateReturnedCalibration} from './fuel-leak-loss.js';
 import { PosRedemptions } from './pos-redemptions.jsx';
-import {fuelLeakLossSummary, fuelLeakSalesForLoss, pumpLeakSales, pumpLeakLiters, pumpSaleLiters, returnedCalibrationSummary, calibrationAmount, calibrationPesoEntry} from './fuel-leak-loss.js';
+import {fuelLeakLossSummary, fuelLeakSalesForLoss, isPumpOut, pumpNonSaleSales, pumpLeakLiters, pumpOutLiters, pumpSaleLiters, returnedCalibrationSummary, calibrationAmount, calibrationPesoEntry} from './fuel-leak-loss.js';
 import AdminReportAlerts from './admin-report-alerts.jsx';
 import { CorrectionDecisionActions } from './correction-decision-actions.jsx';
 import { DateCorrectionRequest } from './date-correction-request.jsx';
@@ -1062,7 +1062,7 @@ function compute(report) {
     const unadjustedExpectedDip = n(row.opening) + n(row.delivery) - tankOutflowLiters[row.product] - n(row.pullOut);
     const expectedDip = unadjustedExpectedDip - leakLoss.tankLiters[row.product];
     return { ...row, expectedDip, unadjustedExpectedDip,
-      leakLossLiters: leakLoss.meteredLiters[row.product] + leakLoss.tankLiters[row.product],
+      leakLossLiters: leakLoss.meteredLiters[row.product] + leakLoss.tankLiters[row.product] - leakLoss.pumpOutLiters[row.product],
       unmeteredLeakLossLiters: leakLoss.tankLiters[row.product],
       unadjustedVariance: tankVarianceAmount(report, row, unadjustedExpectedDip),
       variance: tankVarianceAmount(report, row, expectedDip) };
@@ -1073,6 +1073,7 @@ function compute(report) {
     fuelSalesByProduct,
     tankOutflowLiters,
     fuelLeakLossLiters: leakLoss.liters,
+    pumpOutLiters: leakLoss.pumpOutTotal,
     fuelLeakLossSales: leakLoss.sales,
     totalLiters,
     fuelSales,
@@ -2083,8 +2084,8 @@ function exportDetailedReportsToExcel(reports, summary, startDate, endDate) {
   ];
 
   const pumpLedgerRows = [
-    sheetTitle("PUMP NOZZLE DETAIL", 16),
-    excelRow(["BRANCH", "DATE", "SHIFT", "PUMP", "NOZZLE", "PRODUCT", "OPENING", "CLOSING", "METERED LITERS", "LEAK LOSS (L)", "LITERS SOLD", "NEGATIVE VARIANCE", "PUMP PRICE", "ESTIMATED SALES", "CASHIER", "REPORT STATUS"].map((label) => excelCell(label, "Header"))),
+    sheetTitle("PUMP NOZZLE DETAIL", 17),
+    excelRow(["BRANCH", "DATE", "SHIFT", "PUMP", "NOZZLE", "PRODUCT", "OPENING", "CLOSING", "METERED LITERS", "LEAK LOSS (L)", "PUMP OUT (L)", "LITERS SOLD", "NEGATIVE VARIANCE", "PUMP PRICE", "ESTIMATED SALES", "CASHIER", "REPORT STATUS"].map((label) => excelCell(label, "Header"))),
     ...exportReports.flatMap((report) => (report.pumpRows || []).map((row) => {
       const meteredLiters = pumpLitersSold(row);
       const litersSold = pumpSaleLiters(report, row);
@@ -2101,10 +2102,11 @@ function exportDetailedReportsToExcel(reports, summary, startDate, endDate) {
         excelCell(n(row.closing)),
         excelCell(meteredLiters),
         excelCell(pumpLeakLiters(report, row)),
+        excelCell(pumpOutLiters(report, row)),
         excelCell(litersSold),
         excelCell(negativeVariance, negativeVariance < 0 ? "RedValue" : "Cell"),
         excelCell(pumpPrice),
-        excelCell(Math.max(0, pumpRowSales(report, row) - pumpLeakSales(report, row, pump => pumpRowSales(report, pump)))),
+        excelCell(Math.max(0, pumpRowSales(report, row) - pumpNonSaleSales(report, row))),
         excelCell(report.cashierName || "", "Text"),
         excelCell(reportStatusText(report), "Text"),
       ]);
@@ -2139,10 +2141,10 @@ function exportDetailedReportsToExcel(reports, summary, startDate, endDate) {
     }),
   ];
 
-  const leakLedgerRows = [
-    sheetTitle("FUEL LEAK LOSS", 10),
-    excelRow(["BRANCH", "DATE", "SHIFT", "PRODUCT", "LOSS SOURCE", "LEAK LOSS (L)", "METERED SALES EXCLUDED (PHP)", "EXPLANATION", "RECORDED BY", "RECORDED AT"].map(label => excelCell(label, "Header"))),
-    ...exportReports.flatMap(report => (report.fuelLeakLosses || []).map(loss => {
+  const fuelAdjustmentLedgerRows = (pumpOut) => [
+    sheetTitle(pumpOut ? "PUMP OUT" : "FUEL LEAK LOSS", 10),
+    excelRow(["BRANCH", "DATE", "SHIFT", "PRODUCT", "SOURCE", pumpOut ? "PUMP OUT (L)" : "LEAK LOSS (L)", "METERED SALES EXCLUDED (PHP)", "EXPLANATION", "RECORDED BY", "RECORDED AT"].map(label => excelCell(label, "Header"))),
+    ...exportReports.flatMap(report => (report.fuelLeakLosses || []).filter(row => isPumpOut(row) === pumpOut).map(loss => {
       const pump = report.pumpRows.find(row => row.id === loss.pumpRowId);
       return excelRow([
         excelCell(report.branch, "Text"), excelCell(report.date, "Text"), excelCell(shortShiftLabel(report.shiftId), "Text"),
@@ -2219,9 +2221,10 @@ function exportDetailedReportsToExcel(reports, summary, startDate, endDate) {
     excelWorksheet("DIP REFERENCE", [92, 74, 96, 82, 82, 82, 82, 82, 82, 82, 82, 82, 82, 82, 82, 82], ugtRows),
     excelWorksheet("SYSTEM REPORT", [92, 74, 96, 120, 110, 110, 110, 130, 130, 130, 120, 110, 110, 110], systemRows),
     excelWorksheet("PRICE AUDIT", [92, 78, 96, 90, 102, 90, 90, 112, 108, 108, 90, 98, 120], priceAuditRows),
-    excelWorksheet("PUMP NOZZLE DETAIL", [92, 78, 96, 86, 90, 86, 94, 94, 94, 94, 94, 108, 90, 104, 120, 120], pumpLedgerRows),
+    excelWorksheet("PUMP NOZZLE DETAIL", [92, 78, 96, 86, 90, 86, 94, 94, 94, 94, 94, 94, 108, 90, 104, 120, 120], pumpLedgerRows),
     excelWorksheet("DIP REFERENCE DETAIL", [92, 78, 96, 120, 86, 96, 96, 86, 92, 92, 92, 92, 100, 94, 94, 94, 120, 120], tankLedgerRows),
-    excelWorksheet("FUEL LEAK LOSS", [92, 78, 96, 86, 180, 100, 160, 260, 160, 170], leakLedgerRows),
+    excelWorksheet("FUEL LEAK LOSS", [92, 78, 96, 86, 180, 100, 160, 260, 160, 170], fuelAdjustmentLedgerRows(false)),
+    ...(exportReports.some(report => (report.fuelLeakLosses || []).some(isPumpOut)) ? [excelWorksheet("PUMP OUT", [92, 78, 96, 86, 180, 100, 160, 260, 160, 170], fuelAdjustmentLedgerRows(true))] : []),
     excelWorksheet("BANK DEPOSIT AUDIT", [92, 78, 96, 130, 130, 96, 130, 84, 116, 84, 116, 120, 120], bankAuditRows),
     excelWorksheet("DEDUCTION AUDIT", [92, 78, 96, 130, 96, 120, 120, 180, 86, 86, 86, 86], deductionAuditRows),
     excelWorksheet("PO CASH VOUCHER", [92, 78, 96, 120, 110, 180, 96, 120, 120, 180, 120], poPrAuditRows),
@@ -4832,10 +4835,11 @@ function CashierPage({ onPrepareCash, onSaveDelivery, isSavingDelivery, onReadin
       <>
       <ReturnedCalibration report={report} onChange={(index,value)=>patchReport(["tankRows",index,"calibrationAmount"],value)} />
       <FuelLeakLoss report={report} onChange={rows => patchReport(["root", "fuelLeakLosses"], rows)} />
+      <FuelLeakLoss pumpOut report={report} onChange={rows => patchReport(["root", "fuelLeakLosses"], rows)} />
       <Section title="Reference Inventory">
         <TankDeliveries key={reportKey(report.branch,report.date,report.shiftId)} report={report} onSave={onSaveDelivery} />
         <p className="neutral">Reference inventory only. Tank differences do not create a financial error. Sales come from pump readings.</p>
-        <Table headers={["Tank", "Previous Shift Dip", "Delivery", "Pull-Out", "Fuel Leak Loss (L)", "Current Actual Dip", "Before Tank Loss", "Underground Tank Difference"]} minWidth="980px">
+        <Table headers={["Tank", "Previous Shift Dip", "Delivery", "Unmetered Pull-Out", "Fuel Leak Loss (L)", "Current Actual Dip", "Before Tank Loss", "Underground Tank Difference"]} minWidth="980px">
           {result.tankRows.map((row, index) => (
             <tr key={row.id}>
               <td><b>{row.tank}</b></td>
@@ -4914,6 +4918,7 @@ function CashierPage({ onPrepareCash, onSaveDelivery, isSavingDelivery, onReadin
             <Card title="Cashier" value={report.cashierName || "Missing"} tone={report.cashierName ? "green" : "yellow"} />
             <Card title="Total Liters Sold" value={liter(result.totalLiters)} />
             <Card title="Fuel Leak Loss" value={liter(result.fuelLeakLossLiters)} />
+            {result.pumpOutLiters > 0 && <Card title="Pump Out" value={liter(result.pumpOutLiters)} />}
             <Card title="Pump Warnings" value={`${fieldWarnings.length}`} tone={fieldWarnings.length ? "yellow" : "green"} />
             <Card title="Report Status" value={reportStatusLabel(report, reviewFlags)} tone={reportStatusTone(report, reviewFlags)} />
           </div>
@@ -7128,7 +7133,7 @@ function AdminPage({ logout, sessionToken, branch, setBranch, selectedDate, setS
 
             <details className="details-panel admin-report-details-panel" open>
               <summary>Pump Register</summary>
-              <Table headers={["Pump", "Nozzle", "Product", "Previous Closing", "Current Closing", "Metered Liters", "Leak Loss (L)", "Liters Sold"]} minWidth="820px">
+              <Table headers={["Pump", "Nozzle", "Product", "Previous Closing", "Current Closing", "Metered Liters", "Leak Loss (L)", "Pump Out (L)", "Liters Sold"]} minWidth="820px">
                 {(selectedAdminReport.pumpRows || []).map((row) => (
                   <tr key={row.id}>
                     <td><b>{row.pump}</b></td>
@@ -7138,6 +7143,7 @@ function AdminPage({ logout, sessionToken, branch, setBranch, selectedDate, setS
                     <td>{n(row.closing).toFixed(2)}</td>
                     <td>{liter(pumpLitersSold(row))}</td>
                     <td>{liter(pumpLeakLiters(selectedAdminReport, row))}</td>
+                    <td>{liter(pumpOutLiters(selectedAdminReport, row))}</td>
                     <td><b>{liter(pumpSaleLiters(selectedAdminReport, row))}</b></td>
                   </tr>
                 ))}
@@ -7191,6 +7197,7 @@ function AdminPage({ logout, sessionToken, branch, setBranch, selectedDate, setS
             <details className="details-panel admin-report-details-panel">
               <summary>Underground Tanks</summary>
               <FuelLeakLoss report={selectedAdminReport} />
+              <FuelLeakLoss pumpOut report={selectedAdminReport} />
               <Table headers={["Product", "Opening", "Delivery", "Pullout", "Calibration (PHP)", "Fuel Leak Loss (L)", "Actual Dip", "Before Tank Loss", "Difference"]} minWidth="820px">
                 {selectedAdminReportResult.tankRows.map((row) => (
                   <tr key={row.id}>
