@@ -10,6 +10,7 @@ function Scene() {
     <h1>Leak loss display test</h1><p>Test data only</p>
     <PumpPhotoWorkflow report={report} onReading={()=>{throw Error('Unexpected reading edit');}}/>
     <FuelLeakLoss report={report} onChange={rows=>setReport(old=>({...old,fuelLeakLosses:rows}))}/>
+    <FuelLeakLoss pumpOut report={report} onChange={rows=>setReport(old=>({...old,fuelLeakLosses:rows}))}/>
   </main>;
 }
 createRoot(document.getElementById('root')).render(<Scene/>);
