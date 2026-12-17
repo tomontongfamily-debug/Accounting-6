@@ -2,7 +2,18 @@
 // accepts older servers that return the complete store in one response.
 const verifiedStores=new Map();
 export function clearStorePageCache(){verifiedStores.clear();}
-export async function loadStorePages(post, onProgress = () => {}, { timeoutMs = 45000, cacheKey = '' } = {}) {
+export async function loadStorePages(post, onProgress = () => {}, { timeoutMs = 45000, cacheKey = '', snapshotRetries = 0 } = {}) {
+  for (let attempt=0;;attempt++) {
+    try {
+      return await loadSnapshot(post,onProgress,timeoutMs,cacheKey);
+    } catch(error) {
+      if(error.code!=='STORE_REVISION_CHANGED'||attempt>=snapshotRetries)throw error;
+      onProgress(0);
+    }
+  }
+}
+
+async function loadSnapshot(post,onProgress,timeoutMs,cacheKey) {
   const reportRows=[],priceRows=[],seen=new Set();
   const cached=cacheKey?verifiedStores.get(cacheKey):null;
   let revision,scope,delta;
@@ -23,7 +34,8 @@ export async function loadStorePages(post, onProgress = () => {}, { timeoutMs = 
       clearTimeout(timer);
     }
     if(!Array.isArray(page.reportRows)||!Array.isArray(page.priceRows))throw Error('Unable to verify all saved reports. Please retry.');
-    if(revision!==undefined&&(revision!==page.storeRevision||scope!==page.storeScope||delta!==page.delta))throw Error('Reports changed while loading. Please refresh again.');
+    if(revision!==undefined&&scope!==page.storeScope)throw Error('The station session changed. Please refresh again.');
+    if(revision!==undefined&&(revision!==page.storeRevision||delta!==page.delta))throw Object.assign(Error('Reports changed while loading. Please try again.'),{code:'STORE_REVISION_CHANGED'});
     revision=page.storeRevision;scope=page.storeScope;delta=page.delta;
     reportRows.push(...page.reportRows);priceRows.push(...page.priceRows);
     onProgress(reportRows.length);

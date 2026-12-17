@@ -2342,8 +2342,11 @@ function normalizeReport(report, branch, date, shiftId, prices, pricingMeta = {}
   return next;
 }
 
-async function loadOnlineStore(sessionToken) {
-  const { priceRows = [], reportRows = [] } = await loadStorePages(input=>apiPost("/api/store/load", input, sessionToken), undefined, {cacheKey:JSON.stringify([sessionToken,window.__fueltechPilotConfig.mode,window.__fueltechPilotConfig.start_date])});
+async function loadOnlineStore(sessionToken, { role, branch, onProgress } = {}) {
+  const { priceRows = [], reportRows = [] } = await loadStorePages(input=>apiPost("/api/store/load", input, sessionToken), onProgress, {
+    cacheKey:JSON.stringify([sessionToken,role,branch,window.__fueltechPilotConfig.mode,window.__fueltechPilotConfig.start_date]),
+    snapshotRetries:role==="Admin"?2:0,
+  });
 
   const nextStore = emptyStore();
 
@@ -2866,6 +2869,8 @@ export default function App() {
   const [lastRefreshedAt, setLastRefreshedAt] = useState("");
   const [initialLoadFinished, setInitialLoadFinished] = useState(false);
   const [initialLoadError, setInitialLoadError] = useState("");
+  const [loadedReportCount, setLoadedReportCount] = useState(0);
+  const retryStoreRef = useRef(null);
   const [lastOnlineSave, setLastOnlineSave] = useState({ reportKey: "", at: "" });
   const [systemHealth, setSystemHealth] = useState({ loading: false, error: "", backupReady: false, healthReady: false, latestBackup: null, latestHealth: null });
   const [clientId] = useState(() => deviceClientId());
@@ -2897,6 +2902,7 @@ export default function App() {
     || (role === "Approver" && approverAccess)
     || (role === "Cashier" && cashierAccess[branch])
     || (role === "Manager" && managerAccess[branch]);
+  const storeBranch = ["Admin","Approver"].includes(role) ? "" : branch;
 
   useEffect(() => {
     if (roleFromPath(window.location.pathname) !== "Admin") return undefined;
@@ -3035,20 +3041,31 @@ export default function App() {
     hasLoadedOnlineStoreRef.current = false;
     setInitialLoadFinished(false);
     setInitialLoadError("");
+    setLoadedReportCount(0);
 
     async function refreshOnlineStore(silent = false) {
       if (silent && (pendingSaveCountRef.current > 0 || isSavingOnlineRef.current || hasUnsavedOnlineChangeRef.current || pricePhotoBusyRef.current)) return;
       const refreshStartedAtVersion = localChangeVersionRef.current;
       const pumpVersion = pumpMutationVersionRef.current;
       if (!silent) setSyncMessage("Connecting online accounting database...");
+      const firstLoad = !hasLoadedOnlineStoreRef.current;
+      if (firstLoad && role === "Admin") {
+        setInitialLoadFinished(false);
+        setInitialLoadError("");
+        setLoadedReportCount(0);
+      }
       try {
         const { onlineStore, draftSyncError } = await loadReportsWithDraftSync({
-          load: () => loadOnlineStore(sessionToken),
-          flush: navigator.onLine && role !== "Approver" ? (onlineStore) => flushOfflineReports(sessionToken, role === "Admin" ? "" : branch, onlineStore.reports, role) : null,
+          load: () => loadOnlineStore(sessionToken, {
+            role, branch:storeBranch,
+            onProgress: firstLoad && role === "Admin" ? count => { if (mounted) setLoadedReportCount(count); } : undefined,
+          }),
+          flush: navigator.onLine && role !== "Approver" && (role !== "Admin" || !firstLoad)
+            ? (onlineStore) => flushOfflineReports(sessionToken, storeBranch, onlineStore.reports, role) : null,
         });
         if (!mounted) return;
         if (refreshStartedAtVersion !== localChangeVersionRef.current || pumpVersion !== pumpMutationVersionRef.current || pendingSaveCountRef.current > 0 || (silent && pricePhotoBusyRef.current)) return;
-        setStore(role === "Approver" ? onlineStore : storeWithLocalDrafts(onlineStore, role === "Admin" ? "" : branch, role));
+        setStore(role === "Approver" ? onlineStore : storeWithLocalDrafts(onlineStore, storeBranch, role));
         hasLoadedOnlineStoreRef.current = true;
         if (role === "Admin") {
           loadSystemHealth(sessionToken)
@@ -3096,6 +3113,7 @@ export default function App() {
     }
 
     const storeRefreshQueue=createStoreRefreshQueue(refreshOnlineStore,{minIntervalMs:5000});
+    retryStoreRef.current=()=>storeRefreshQueue.refresh();
     storeRefreshQueue.refresh();
 
     loadRealtimeConfig(sessionToken)
@@ -3136,6 +3154,7 @@ export default function App() {
 
     return () => {
       mounted = false;
+      retryStoreRef.current=null;
       storeRefreshQueue.stop();
       window.clearTimeout(realtimeRefreshTimer);
       window.clearInterval(demoRefreshInterval);
@@ -3145,7 +3164,7 @@ export default function App() {
       window.removeEventListener("online", refreshWhenVisible);
       document.removeEventListener("visibilitychange", refreshWhenVisible);
     };
-  }, [accessAllowed, sessionToken, role, branch]);
+  }, [accessAllowed, sessionToken, role, storeBranch]);
 
   useEffect(() => {
     if (!accessAllowed || !sessionToken || role !== "Cashier" || !cashierReportOpen) {
@@ -4422,7 +4441,7 @@ export default function App() {
               : <ApproverPage allReports={store.reports} consolidatedDeposits={consolidatedDeposits} startDate={summaryStartDate} setStartDate={setSummaryStartDate} endDate={summaryEndDate} setEndDate={setSummaryEndDate} approveDepositVerification={approveDepositVerification} reviewDepositRemovalRequest={reviewDepositRemovalRequest} lastRefreshedAt={lastRefreshedAt} logout={logout} />)}
 
 
-            {role === "Admin" && <AdminStoreGate finished={initialLoadFinished} error={initialLoadError} loadedReportCount={Object.keys(store.reports).length} retry={()=>window.location.reload()} logout={logout}><AdminPage logout={logout} sessionToken={sessionToken} branch={branch} setBranch={setBranch} selectedDate={selectedDate} setSelectedDate={setSelectedDate} selectedShiftId={selectedShiftId} setSelectedShiftId={setSelectedShiftId} lastRefreshedAt={lastRefreshedAt} report={activeReport} result={activeResult} priceBook={store.priceBook} allReports={store.reports} patchFuelDeliveryCosts={patchFuelDeliveryCosts} verifyDeposit={verifyDeposit} approveDepositRemoval={approveDepositRemoval} rejectDepositRemoval={rejectDepositRemoval} correctionRequests={correctionRequests} missingShiftActivities={missingShiftActivities} approveCorrectionRequest={approveCorrectionRequest} rejectCorrectionRequest={rejectCorrectionRequest} summaryStartDate={summaryStartDate} setSummaryStartDate={setSummaryStartDate} summaryEndDate={summaryEndDate} setSummaryEndDate={setSummaryEndDate} adminSummaryReports={adminSummaryReports} adminSummary={adminSummary} adminInsights={adminInsights} mobileStationBranch={mobileStationBranch} setMobileStationBranch={setMobileStationBranch} mobileStationStartDate={mobileStationStartDate} setMobileStationStartDate={setMobileStationStartDate} mobileStationEndDate={mobileStationEndDate} setMobileStationEndDate={setMobileStationEndDate} mobileStationSummary={mobileStationSummary} consolidatedDeposits={consolidatedDeposits} exportDailyBackup={exportDailyBackup} systemHealth={systemHealth} healthStartDate={healthStartDate} setHealthStartDate={setHealthStartDate} healthEndDate={healthEndDate} setHealthEndDate={setHealthEndDate} healthRows={healthRows} healthCounts={healthCounts} depositRows={depositRows} depositCounts={depositCounts} rankingRange={rankingRange} setRankingRange={setRankingRange} rankingRows={rankingRows} rankingReportCount={rankingReports.length} weeklyCashFlow={weeklyCashFlow} monthlyCashFlow={monthlyCashFlow} /></AdminStoreGate>}
+            {role === "Admin" && <AdminStoreGate finished={initialLoadFinished} error={initialLoadError} loadedReportCount={loadedReportCount} retry={()=>retryStoreRef.current?.()} logout={logout}><AdminPage logout={logout} sessionToken={sessionToken} branch={branch} setBranch={setBranch} selectedDate={selectedDate} setSelectedDate={setSelectedDate} selectedShiftId={selectedShiftId} setSelectedShiftId={setSelectedShiftId} lastRefreshedAt={lastRefreshedAt} report={activeReport} result={activeResult} priceBook={store.priceBook} allReports={store.reports} patchFuelDeliveryCosts={patchFuelDeliveryCosts} verifyDeposit={verifyDeposit} approveDepositRemoval={approveDepositRemoval} rejectDepositRemoval={rejectDepositRemoval} correctionRequests={correctionRequests} missingShiftActivities={missingShiftActivities} approveCorrectionRequest={approveCorrectionRequest} rejectCorrectionRequest={rejectCorrectionRequest} summaryStartDate={summaryStartDate} setSummaryStartDate={setSummaryStartDate} summaryEndDate={summaryEndDate} setSummaryEndDate={setSummaryEndDate} adminSummaryReports={adminSummaryReports} adminSummary={adminSummary} adminInsights={adminInsights} mobileStationBranch={mobileStationBranch} setMobileStationBranch={setMobileStationBranch} mobileStationStartDate={mobileStationStartDate} setMobileStationStartDate={setMobileStationStartDate} mobileStationEndDate={mobileStationEndDate} setMobileStationEndDate={setMobileStationEndDate} mobileStationSummary={mobileStationSummary} consolidatedDeposits={consolidatedDeposits} exportDailyBackup={exportDailyBackup} systemHealth={systemHealth} healthStartDate={healthStartDate} setHealthStartDate={setHealthStartDate} healthEndDate={healthEndDate} setHealthEndDate={setHealthEndDate} healthRows={healthRows} healthCounts={healthCounts} depositRows={depositRows} depositCounts={depositCounts} rankingRange={rankingRange} setRankingRange={setRankingRange} rankingRows={rankingRows} rankingReportCount={rankingReports.length} weeklyCashFlow={weeklyCashFlow} monthlyCashFlow={monthlyCashFlow} /></AdminStoreGate>}
             {showReportConfirm && (
               <ConfirmReportDialog
                 key={zeroSalesReviewKey(activeReport, activeResult)}

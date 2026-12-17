@@ -62,7 +62,24 @@ async function allRows(query) {
     rows.push(...data);if(data.length<1000)return rows;
   }
 }
-export async function execute(session,envelope,{db=pilotDatabase(),cvClient,posRead,posEnv=process.env,forceSources=false,backupPhoto,attempt=0,photoUploads=new Map(),cacheState=db===sharedDatabase}={}) {
+
+async function storeProjection(db, config, session, input, revision) {
+  const scope=JSON.stringify([config.mode,config.start_date,session.role,session.branch||'']);
+  const since=Number(input.sinceRevision);
+  let keys;
+  if(input.storeScope===scope&&Number.isSafeInteger(since)&&since>=0&&since<=revision) {
+    if(since===revision) keys=new Set();
+    else {
+      const changes=await db.rpc('fueltech_pilot_changes_v2',{p_mode:config.mode,p_since:since,p_through:revision});
+      if(changes.error||!changes.data)throw fail('Unable to verify changed station records.');
+      // A root or POS change can affect totals for reports outside the changed keys.
+      if(!changes.data.full)keys=new Set(changes.data.keys);
+    }
+  }
+  return {keys,metadata:{storeRevision:revision,storeScope:scope,delta:keys!==undefined}};
+}
+
+export async function execute(session,envelope,{db=pilotDatabase(),cvClient,posRead,posEnv=process.env,forceSources=false,backupPhoto,attempt=0,photoUploads=new Map(),cacheState=db===sharedDatabase,packAdminSnapshot=false}={}) {
   if(!['Admin','Approver','Cashier','Manager'].includes(session.role)) throw fail('Invalid station role.',403);
   const config=await configuration(db);
   if(['Cashier','Manager'].includes(session.role)&&!configuredStations(config).includes(session.branch)) throw fail('This station is not enabled.',403);
@@ -81,6 +98,10 @@ export async function execute(session,envelope,{db=pilotDatabase(),cvClient,posR
   const usesPos=(!physicalEntryOnly||forceSources)&&(['Admin','Approver'].includes(session.role)||session.branch==='Liloan');
   const readOnly=['/api/store/load','/api/prices/load','/api/realtime/config','/api/reports/lease','/api/demo/pump-report','/api/demo/cv-status','/api/demo/deposits','/api/demo/audit','/api/admin/system-health'].includes(route);
   if(!/^\/api\/(demo\/|store\/|prices\/|reports\/|realtime\/|admin\/)/.test(route||'')||!/^\w{8}-\w{4}-4\w{3}-[89ab]\w{3}-\w{12}$/i.test(mutationId||'')) throw fail('Invalid pilot request.',400);
+  const adminRead=session.role==='Admin'&&!forceSources;
+  if(adminRead&&route==='/api/realtime/config'&&config.storage_version===2) return {enabled:false};
+  const committedAdminStore=adminRead&&config.storage_version===2&&route==='/api/store/load'&&input.paged===true;
+  const committedAdminHealth=adminRead&&config.storage_version===2&&route==='/api/admin/system-health';
   const hash=createHash('sha256').update(JSON.stringify({role:session.role,branch:session.branch,...envelope})).digest('hex');
   const receipt=readOnly?{data:null}:await db.from('fueltech_pilot_receipts').select('request_hash,result').eq('mode',config.mode).eq('mutation_id',mutationId).maybeSingle();
   if(receipt.error) throw fail('Unable to verify the save receipt.');
@@ -89,11 +110,23 @@ export async function execute(session,envelope,{db=pilotDatabase(),cvClient,posR
     return receipt.data.result;
   }
   const incremental=config.storage_version===2;
-  const loaded=incremental?{data:await loadState(db,config.mode,{audit:route==='/api/demo/audit',before:input.before??null,cache:cacheState})}:await db.from('fueltech_pilot_state').select('revision,data').eq('mode',config.mode).maybeSingle();
+  const loaded=incremental?{data:await loadState(db,config.mode,{audit:route==='/api/demo/audit',before:input.before??null,cache:cacheState,readOnly:committedAdminStore||committedAdminHealth})}:await db.from('fueltech_pilot_state').select('revision,data').eq('mode',config.mode).maybeSingle();
   if(loaded.error) throw fail('Unable to load the pilot records.');
   let storeRevision=loaded.data?.revision||0;
   let state=loaded.data?.data;
   if(state&&(state.mode!==config.mode||state.startDate!==config.start_date)) throw fail('Cutover differs from saved pilot records. Restore or review configuration before continuing.');
+  // The Admin dashboard reads the same committed report projection without
+  // running a source import or transaction for every page of its history.
+  if(state&&committedAdminStore) {
+    const {keys,metadata}=await storeProjection(db,config,session,input,storeRevision);
+    const request=packAdminSnapshot&&!input.after?{...input,paged:false}:input;
+    const {result}=await runAction(state,session,route,request,{storeChangedKeys:keys,committedRead:true});
+    return {...result,...metadata};
+  }
+  if(state&&committedAdminHealth) {
+    const {result}=await runAction(state,session,route,input,{committedRead:true});
+    return result;
+  }
   if(!state) {
     const launch=await launchStatus(db,config);
     if(!launch.ready) throw fail(launch.timeReached?'Complete the preceding Shift 3 pump and tank closing readings in the existing app first.':`New Liloan reports begin ${config.start_date} at 4:00 a.m. Manila time.`,423);
@@ -171,27 +204,14 @@ export async function execute(session,envelope,{db=pilotDatabase(),cvClient,posR
   }
   if(incremental&&route==='/api/demo/audit')outcome.result.nextCursor=loaded.data?.auditCursor??null;
   if(incremental&&route==='/api/store/load'&&input.paged) {
-    // Dependent totals/prices can change after source imports and deposits. A
-    // root or POS metadata change deliberately falls back to a complete page.
-    const scope=JSON.stringify([config.mode,config.start_date,session.role,session.branch||'']);
-    const since=Number(input.sinceRevision);
-    let delta=false;
-    if(input.storeScope===scope&&Number.isSafeInteger(since)&&since>=0&&since<=storeRevision) {
-      const changes=await db.rpc('fueltech_pilot_changes_v2',{p_mode:config.mode,p_since:since,p_through:storeRevision});
-      if(changes.error)throw fail('Unable to verify changed station records.');
-      // Sources are refreshed during reads too. All affected computed fields
-      // remain authoritative when a global dependency changes.
-      delta=!changes.data.full;
-      if(delta) {
-        const keys=new Set(changes.data.keys);
-        const filtered=await runAction(outcome.state,session,route,input,{storeChangedKeys:keys});
-        outcome.result=filtered.result;
-      }
+    const {keys,metadata}=await storeProjection(db,config,session,input,storeRevision);
+    if(keys) {
+      const filtered=await runAction(outcome.state,session,route,input,{storeChangedKeys:keys});
+      outcome.result=filtered.result;
     }
     // A concurrent save after this request's snapshot must be requested on the
     // next refresh rather than being incorrectly acknowledged by this one.
-    outcome.result.storeRevision=storeRevision;
-    outcome.result.storeScope=scope;outcome.result.delta=delta;
+    Object.assign(outcome.result,metadata);
   }
   return outcome.result;
 }

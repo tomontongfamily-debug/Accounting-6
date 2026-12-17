@@ -15,7 +15,7 @@ import { mergeOcrEvidence, pendingOcrAttempt, completedPhotoOcrEvidence } from '
 import {temporaryPriceGrant,temporaryManualPriceOpen,validTemporaryManualPriceReading} from '../src/temporary-price-reading.js';
 
 import { accountingTiming, dateOffset } from './integrations.mjs';
-import { storePage } from '../api/_shared/store-page.js';
+import { storePage, STORE_PAGE_ROWS } from '../api/_shared/store-page.js';
 import { isPumpOut, validateFuelLeakLosses } from '../src/fuel-leak-loss.js';
 import {tankDeliveryError,sameTankDelivery,newTankDelivery,newTankDeliveryLoad,tankDeliveryLoadError,deliveryLoadEntries} from '../src/tank-deliveries.js';
 import { refreshPosReport } from './pos-redemptions.mjs';
@@ -25,7 +25,7 @@ const keyOf=r=>reportKey(r.branch,r.date,r.shiftId);
 const reject=(message,status=400)=>{const e=new Error(message);e.status=status;throw e;};
 const rejectStaleCorrection=message=>{throw Object.assign(new Error(message),{status:409,staleDraft:true});};
 export async function runAction(state,session,route,input={},options={}) {
- const database=structuredClone(state);
+ const database=options.committedRead && ['/api/store/load','/api/admin/system-health'].includes(route) ? state : structuredClone(state);
  let changed=false;
  const save=()=>{changed=true;};
  const send=result=>{
@@ -48,15 +48,17 @@ function authoritative(r) {
   if(r.branch==='Moalboal')r={...r,deductions:{...r.deductions,bankCard:r.deductions?.bankCard??0}};
   r=refreshFuelCVReview(refreshManagerReconciliation(r,database),compute(r));
   if(r.date<stationStartDate(database,r.branch)) return refreshPosReport(r,database.posRedemptionSync);
+  if(r.confirmed) {
+    const active=database.deposits.filter(d=>d.status!=='rejected');
+    const consumed=new Set(active.flatMap(d=>d.carryoverSourceIds));
+    const remainder=active.filter(d=>d.anchorKey===keyOf(r)).reduce((sum,d)=>sum+availableCarryover(d,active)+(!consumed.has(d.id)?Math.max(0,d.unexplainedDifference):0),0);
+    const pilotCashAwaitingDeposit=money(Math.max(0,Number(r.actualCashCounted||0)-reservedReportCash(keyOf(r),Number(r.actualCashCounted||0),active))+remainder);
+    return refreshPosReport({...r,pilotCashAwaitingDeposit},database.posRedemptionSync);
+  }
   const pay=automaticTransactions(database.pay,r), po=automaticTransactions(database.po,r);
   const pricing=getEffectivePricing(database.priceBook,r.branch,r.date,r.shiftId);
-  const active=database.deposits.filter(d=>d.status!=='rejected');
-  const consumed=new Set(active.flatMap(d=>d.carryoverSourceIds));
-  const remainder=active.filter(d=>d.anchorKey===keyOf(r)).reduce((sum,d)=>sum+availableCarryover(d,active)+(!consumed.has(d.id)?Math.max(0,d.unexplainedDifference):0),0);
-  const pilotCashAwaitingDeposit=r.confirmed?money(Math.max(0,Number(r.actualCashCounted||0)-reservedReportCash(keyOf(r),Number(r.actualCashCounted||0),active))+remainder):undefined;
-  if(r.confirmed) return refreshPosReport({...r,pilotCashAwaitingDeposit},database.posRedemptionSync);
   const purchaseRows=r.confirmed?r.purchaseRows:[...(r.purchaseRows||[]).filter(row=>row.source!=='FuelTech CV'),...accountingCashVouchers(database,r)];
-  const next={...r,purchaseRows,cvFuelRows:accountingFuelVouchers(database,r),cvImport:{mode:database.mode,source:'FuelTech CV'},pilotCashAwaitingDeposit,prices:{...r.prices,...pricing.prices},poRows:po.transactions.map(t=>({...t,source:'FuelTech Pay'})),onlinePay:{total:pay.total,count:pay.count,source:'FuelTech Pay'},deductions:{...r.deductions,gcash:pay.total,card:0,paymaya:0}};
+  const next={...r,purchaseRows,cvFuelRows:accountingFuelVouchers(database,r),cvImport:{mode:database.mode,source:'FuelTech CV'},pilotCashAwaitingDeposit:undefined,prices:{...r.prices,...pricing.prices},poRows:po.transactions.map(t=>({...t,source:'FuelTech Pay'})),onlinePay:{total:pay.total,count:pay.count,source:'FuelTech Pay'},deductions:{...r.deductions,gcash:pay.total,card:0,paymaya:0}};
   if(next.cashReviewState && next.reviewedExpectedCash!==compute(next).expectedCash) {next.cashReviewState='';next.recountRequired=false;}
   return refreshPosReport(refreshFuelCVReview(next,compute(next)),database.posRedemptionSync);
 }
@@ -222,13 +224,17 @@ function validatePriceReadingOrder(report,change) {
     if(route==='/api/store/load' || route==='/api/prices/load') {
       const allowed=branch=>['Admin','Approver'].includes(session.role)||branch===session.branch;
       const priceRows=Object.entries(database.priceBook).filter(([b])=>allowed(b)).flatMap(([branch,book])=>Object.entries(book).map(([date,prices])=>({branch,effective_date:date.split('__')[0],coverage:date.includes('__')?'Shift':'Daily',shift_id:date.split('__')[1]||'daily',prices,updated_at:stamp()})));
-      const reportRows=Object.values(database.reports).filter(r=>allowed(r.branch)&&(!options.storeChangedKeys||options.storeChangedKeys.has(keyOf(r)))).map(r=>({report_key:keyOf(r),branch:r.branch,report_date:r.date,shift_id:r.shiftId,data:exposeReport(r,session),updated_at:stamp()}));
+      const reports=Object.values(database.reports).filter(r=>allowed(r.branch)&&(!options.storeChangedKeys||options.storeChangedKeys.has(keyOf(r))));
+      const reportRow=r=>({report_key:keyOf(r),branch:r.branch,report_date:r.date,shift_id:r.shiftId,data:exposeReport(r,session),updated_at:stamp()});
       if(input.paged){
         if(typeof (input.after||'')!=='string')reject('Invalid report page.');
-        const sorted=reportRows.filter(row=>row.report_key>(input.after||'')).sort((a,b)=>a.report_key<b.report_key?-1:a.report_key>b.report_key?1:0);
-        return send(storePage(sorted,input.after?[]:priceRows));
+        const cursor=input.after||'';
+        const sorted=reports.map(report=>({key:keyOf(report),report})).filter(({key})=>key>cursor)
+          .sort((a,b)=>a.key<b.key?-1:a.key>b.key?1:0).slice(0,STORE_PAGE_ROWS+1);
+        function* pageRows(){for(const {report} of sorted)yield reportRow(report);}
+        return send(storePage(pageRows(),input.after?[]:priceRows));
       }
-      return send({ok:true,priceRows,reportRows});
+      return send({ok:true,priceRows,reportRows:reports.map(reportRow)});
     }
     if(route==='/api/demo/delivery-save'){
       requireRole(session,'Cashier');

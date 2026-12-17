@@ -42,3 +42,9 @@ test('Already-open clients can receive complete histories above the uncompressed
  sendStoreJson({headers:{'accept-encoding':'gzip, deflate, br'}},res,payload);
  assert.equal(headers['Content-Encoding'],'gzip');assert.ok(res.bytes.length<4.5*1024*1024);assert.deepEqual(JSON.parse(gunzipSync(res.bytes)),payload);
 });
+test('A compressed snapshot over the configured cap can fall back before any response is written',()=>{
+ const written=[];
+ const res={setHeader(...args){written.push(args);},status(...args){written.push(args);return this;},end(...args){written.push(args);}};
+ assert.equal(sendStoreJson({headers:{'accept-encoding':'gzip'}},res,{reportRows:[{notes:'test report'}]},{maxCompressedBytes:10}),false);
+ assert.deepEqual(written,[]);
+});

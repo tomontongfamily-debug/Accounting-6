@@ -79,7 +79,7 @@ export function applyCompactDelta(snapshot,delta) {
   result.revision=delta.revision;
   return result;
 }
-export async function loadState(db,mode,{audit=false,before=null,fullPos=false,cache=false}={}) {
+export async function loadState(db,mode,{audit=false,before=null,fullPos=false,cache=false,readOnly=false}={}) {
   const options={p_mode:mode,p_audit_limit:audit?100:0,p_before:before};
   const read=async()=>{
     const result=await db.rpc(fullPos?'fueltech_pilot_load_v2':'fueltech_pilot_load_compact',options);
@@ -114,5 +114,5 @@ export async function loadState(db,mode,{audit=false,before=null,fullPos=false,c
   if(!result||Number(result.revision)<Number(head.data.revision)){
     entries.delete(key);throw Object.assign(Error('The station changed while loading. Refresh to load the saved shift.'),{status:503});
   }
-  return structuredClone(result);
+  return readOnly ? result : structuredClone(result);
 }
