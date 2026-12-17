@@ -226,12 +226,13 @@ function validatePriceReadingOrder(report,change) {
       const priceRows=Object.entries(database.priceBook).filter(([b])=>allowed(b)).flatMap(([branch,book])=>Object.entries(book).map(([date,prices])=>({branch,effective_date:date.split('__')[0],coverage:date.includes('__')?'Shift':'Daily',shift_id:date.split('__')[1]||'daily',prices,updated_at:stamp()})));
       const reports=Object.values(database.reports).filter(r=>allowed(r.branch)&&(!options.storeChangedKeys||options.storeChangedKeys.has(keyOf(r))));
       const reportRow=r=>({report_key:keyOf(r),branch:r.branch,report_date:r.date,shift_id:r.shiftId,data:exposeReport(r,session),updated_at:stamp()});
-      if(input.paged){
+      if(input.paged||options.committedRead){
         if(typeof (input.after||'')!=='string')reject('Invalid report page.');
         const cursor=input.after||'';
         const sorted=reports.map(report=>({key:keyOf(report),report})).filter(({key})=>key>cursor)
-          .sort((a,b)=>a.key<b.key?-1:a.key>b.key?1:0).slice(0,STORE_PAGE_ROWS+1);
-        function* pageRows(){for(const {report} of sorted)yield reportRow(report);}
+          .sort((a,b)=>a.key<b.key?-1:a.key>b.key?1:0);
+        if(!input.paged)return send({ok:true,priceRows,reportRows:sorted.map(({report})=>reportRow(report))});
+        function* pageRows(){for(const {report} of sorted.slice(0,STORE_PAGE_ROWS+1))yield reportRow(report);}
         return send(storePage(pageRows(),input.after?[]:priceRows));
       }
       return send({ok:true,priceRows,reportRows:reports.map(reportRow)});
